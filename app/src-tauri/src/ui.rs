@@ -280,6 +280,8 @@ fn tray_menu<R: Runtime>(app: &AppHandle<R>, s: &Settings, paused: bool) -> taur
             let at = recent.iter().position(|e| e.ts < c.ts).unwrap_or(recent.len());
             rows.insert(at, (CANCELLED_ID.into(), format!("↩ 刚取消：{}", menu_snippet(&c.text))));
         }
+        // 仍只列最近 TRAY_HISTORY 条：之后又上屏了几次，旧的取消项自然被挤掉
+        rows.truncate(TRAY_HISTORY);
         for (id, label) in rows {
             items.push(Box::new(MenuItem::with_id(app, id, label, true, None::<&str>)?));
         }

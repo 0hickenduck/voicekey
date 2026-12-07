@@ -169,7 +169,8 @@ fn handle(
         let mut s = st.lock().unwrap();
         return if sh.record_hold.load(Ordering::Relaxed) { record_hold(sh, &mut s, tx, e) } else { record(sh, &mut s, tx, e) };
     }
-    let picking = sh.picking.load(Ordering::Relaxed);
+    // Acquire：与 controller 写 picking 的 Release 配对，读到 true 时 origin 已是本次会话的起点
+    let picking = sh.picking.load(Ordering::Acquire);
     if e.kind == KeyKind::Down && picking {
         if let Some(k) = pf::special(e.code) {
             // 只接管起点窗口里不带修饰键的选择键；切走后或按组合键（Shift+Enter、Ctrl+1）原样放行，Esc 也不取消

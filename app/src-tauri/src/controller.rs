@@ -357,7 +357,8 @@ impl Ctl {
                 }
             }
             HotEvent::PasteLast => {
-                if self.recording || self.mode != Mode::Idle {
+                // 与写历史、暂存取消、托盘最近识别一致：关了识别历史就不贴
+                if self.recording || self.mode != Mode::Idle || !self.settings.read().unwrap().history {
                     return;
                 }
                 // 最近上屏的一条，或者更晚取消掉的那段（只在内存里）
@@ -612,11 +613,11 @@ impl Ctl {
                 self.user_picked = true;
             }
             self.front = pf::front_app();
-            // 键盘会话只在起点窗口里接管选择键；先写起点再打开拦截，钩子线程不会读到旧值
+            // 键盘会话只在起点窗口里接管选择键；先写起点再打开拦截（Release，钩子线程 Acquire 读 picking 后必能看到新起点）
             let origin = self.front.filter(|_| !self.mouse).map_or(0, |f| f.root_id());
             self.hk.origin.store(origin, Ordering::Relaxed);
             // 鼠标会话的面板可能一直开着，不吞方向键/数字/回车，免得别处打字失灵
-            self.hk.picking.store(!self.mouse, Ordering::Relaxed);
+            self.hk.picking.store(!self.mouse, Ordering::Release);
             // 安全输入下钩子收不到方向键/数字：改为让面板取得焦点自己接收按键
             ui::pick_show(&self.app, pf::caret(), self.rows.len(), pf::secure_input());
         }
@@ -751,12 +752,7 @@ impl Ctl {
                         self.mode = Mode::Idle;
                         self.tasks.clear();
                     } else if self.pick_empty() {
-                        // 一个字都没识别出来（开口前就超时、各路都失败）：留 1.5 秒看清提示，再自动收起、放开按键
-                        let (gen, token, tx) = (self.gen, self.timeout_token, self.tx.clone());
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(1500)).await;
-                            let _ = tx.send(Msg::Dismiss { gen, token });
-                        });
+                        self.schedule_dismiss();
                     }
                 }
                 self.emit_rows();
@@ -807,9 +803,18 @@ impl Ctl {
 
     /// 候选框已停止、各路都结束且没有一条有字（全是报错/跳过）
     fn pick_empty(&self) -> bool {
-        self.mode == Mode::Pick
-            && !self.recording
-            && self.rows.iter().all(|r| matches!(r.state, RowState::Error | RowState::Skip))
+        self.mode == Mode::Pick && !self.recording && rows_empty(&self.rows)
+    }
+
+    /// 一个字都没识别出来（开口前就超时、各路都失败）：留 1.5 秒看清提示，再自动收起、放开按键。
+    /// 先换 timeout_token：作废挂着的定稿超时；之后接着说/新会话会再换 token 或 gen，这次收起随之作废
+    fn schedule_dismiss(&mut self) {
+        self.timeout_token += 1;
+        let (gen, token, tx) = (self.gen, self.timeout_token, self.tx.clone());
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = tx.send(Msg::Dismiss { gen, token });
+        });
     }
 
     fn end(&mut self) {
@@ -827,6 +832,14 @@ impl Ctl {
                     }
                 }
                 self.emit_rows();
+                // 录音中各路就已全部结束（都报错、没有可用渠道，或都已定稿）：没有要等的定稿，不挂 15 秒超时，
+                // 否则超时会把报错提示当成识别结果写进历史、粘贴出去。一个字都没有时照常 1.5 秒后收起
+                if self.mode == Mode::Pick && !rows_waiting(&self.rows) {
+                    if self.pick_empty() {
+                        self.schedule_dismiss();
+                    }
+                    return;
+                }
             }
             Mode::Idle => return,
         }
@@ -910,7 +923,7 @@ impl Ctl {
             t.finish();
         }
         if self.mode == Mode::Pick {
-            self.hk.picking.store(false, Ordering::Relaxed);
+            self.hk.picking.store(false, Ordering::Release);
             self.hk.origin.store(0, Ordering::Relaxed);
             ui::pick_hide(&self.app);
         }
@@ -1059,17 +1072,43 @@ fn esc_cancels(mode: Mode, mouse: bool) -> bool {
 
 /// 取消时留下哪一行：选中行有字就用它，否则第一条有字的行（报错/跳过行里是提示语，不算）
 fn cancel_keep(rows: &[Row], sel: usize) -> Option<&Row> {
-    let has_text = |r: &&Row| matches!(r.state, RowState::Listen | RowState::Wait | RowState::Final) && !r.text.is_empty();
+    let has_text =
+        |r: &&Row| matches!(r.state, RowState::Listen | RowState::Wait | RowState::Final) && !r.text.trim().is_empty();
     rows.get(sel).filter(has_text).or_else(|| rows.iter().find(has_text))
+}
+
+/// 还有渠道在听或等定稿
+fn rows_waiting(rows: &[Row]) -> bool {
+    rows.iter().any(|r| matches!(r.state, RowState::Listen | RowState::Wait))
+}
+
+/// 各路都结束且没有一条有字：全是报错/跳过（报错行里的是提示语）
+fn rows_empty(rows: &[Row]) -> bool {
+    rows.iter().all(|r| matches!(r.state, RowState::Error | RowState::Skip))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::Channel;
 
     fn row(channel: Channel, state: RowState, text: &str) -> Row {
         Row { channel, text: text.into(), state, ms: None }
+    }
+
+    #[test]
+    fn stop_with_all_rows_done_needs_no_final_timeout() {
+        // 录音中各路就都报错了：停麦时没有要等的定稿（不挂 15 秒超时），而且一个字都没有 → 1.5 秒后收起
+        let failed = [row(Channel::Doubao, RowState::Error, "网络错误"), row(Channel::Qwen, RowState::Error, "没有识别到内容")];
+        assert!(!rows_waiting(&failed) && rows_empty(&failed));
+        // 中键会话只有一个未下载的离线渠道：同样直接收起
+        let skipped = [row(Channel::Offline, RowState::Skip, "离线模型未下载，已跳过")];
+        assert!(!rows_waiting(&skipped) && rows_empty(&skipped));
+        // 有一路已定稿、其余报错：不等超时，也不收起，留给用户挑
+        let partly = [row(Channel::Doubao, RowState::Final, "定稿"), row(Channel::Qwen, RowState::Error, "网络错误")];
+        assert!(!rows_waiting(&partly) && !rows_empty(&partly));
+        // 还有一路在等定稿：照常挂超时
+        let pending = [row(Channel::Doubao, RowState::Wait, "半句"), row(Channel::Qwen, RowState::Error, "网络错误")];
+        assert!(rows_waiting(&pending) && !rows_empty(&pending));
     }
 
     #[test]
@@ -1103,6 +1142,9 @@ mod tests {
         let empty = [row(Channel::Doubao, RowState::Error, "网络错误"), row(Channel::Offline, RowState::Skip, "离线模型未下载，已跳过")];
         assert!(cancel_keep(&empty, 0).is_none());
         assert!(cancel_keep(&[row(Channel::Doubao, RowState::Listen, "")], 0).is_none());
+        // 只有空白的行也不算有字
+        let blank = [row(Channel::Doubao, RowState::Final, " \n"), row(Channel::Qwen, RowState::Wait, "千问")];
+        assert_eq!(cancel_keep(&blank, 0).map(|r| r.channel), Some(Channel::Qwen));
     }
 
     #[test]
