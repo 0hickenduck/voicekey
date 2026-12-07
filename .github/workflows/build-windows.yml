@@ -29,9 +29,9 @@ jobs:
         with:
           key: x86_64-pc-windows-msvc
 
-      - name: Test history and hotkey modules
+      - name: Test history, hotkey, settings and controller modules
         working-directory: app/src-tauri
-        run: cargo test --target x86_64-pc-windows-msvc -- history hotkey
+        run: cargo test --target x86_64-pc-windows-msvc -- history hotkey settings controller
 
       - name: Build
         working-directory: app

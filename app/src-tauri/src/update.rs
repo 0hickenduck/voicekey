@@ -1,11 +1,21 @@
 //! 应用内更新：GitHub Release 上的 latest.json（tauri-plugin-updater，minisign 校验）
+//!
+//! 个人 fork（history 分支）：tauri.conf.json 里的端点仍是上游 J3n5en/voicekey 的 Release，
+//! 装上去会覆盖本分支的改动，所以整套应用内更新关闭（ENABLED）：不定时检查、不提示、不安装。
+//! 新版本由 fork 的 GitHub Actions（.github/workflows/build-windows.yml）构建后手动安装。
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, LazyLock, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_updater::UpdaterExt;
 
-static STATE: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(json!({ "state": "idle" })));
+/// 关闭时状态恒为 "disabled"，设置页据此显示说明而不是「检查更新」
+const ENABLED: bool = false;
+
+static STATE: LazyLock<Mutex<Value>> = LazyLock::new(|| {
+    let state = if ENABLED { "idle" } else { "disabled" };
+    Mutex::new(json!({ "state": state }))
+});
 
 pub fn status() -> Value {
     STATE.lock().unwrap().clone()
@@ -37,6 +47,9 @@ fn set<R: Runtime>(app: &AppHandle<R>, v: Value) {
 
 /// 启动后延迟检查，之后每 12 小时检查一次；失败静默
 pub fn schedule<R: Runtime>(app: &AppHandle<R>) {
+    if !ENABLED {
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -48,7 +61,7 @@ pub fn schedule<R: Runtime>(app: &AppHandle<R>) {
 }
 
 pub fn check<R: Runtime>(app: &AppHandle<R>, manual: bool) {
-    if matches!(state().as_str(), "checking" | "downloading") {
+    if !ENABLED || matches!(state().as_str(), "checking" | "downloading") {
         return;
     }
     let app = app.clone();
@@ -68,7 +81,7 @@ pub fn check<R: Runtime>(app: &AppHandle<R>, manual: bool) {
 
 /// 下载并安装最新版，完成后重启
 pub fn install<R: Runtime>(app: &AppHandle<R>) {
-    if matches!(state().as_str(), "checking" | "downloading") {
+    if !ENABLED || matches!(state().as_str(), "checking" | "downloading") {
         return;
     }
     let app = app.clone();

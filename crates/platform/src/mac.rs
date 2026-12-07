@@ -376,6 +376,20 @@ impl FrontApp {
             app.activateWithOptions(NSApplicationActivationOptions::empty());
         }
     }
+
+    /// 按应用区分：pid
+    pub fn root_id(&self) -> isize {
+        self.0 as isize
+    }
+
+    pub fn is_foreground(&self) -> bool {
+        is_foreground_root(self.root_id())
+    }
+}
+
+/// 前台应用的 pid 是否为 id（`FrontApp::root_id`）。不加锁，可在键盘钩子线程里调用
+pub fn is_foreground_root(id: isize) -> bool {
+    id != 0 && front_app().is_some_and(|f| f.0 as isize == id)
 }
 
 pub mod perm {

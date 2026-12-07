@@ -87,6 +87,11 @@ pub fn tray_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
             let s = st.settings.read().unwrap().clone();
             ui::refresh_tray(app, &s, p);
         }
+        ui::CANCELLED_ID => {
+            if let Some(e) = history::cancelled() {
+                pf::copy(&e.text);
+            }
+        }
         _ if id.starts_with("hist:") => {
             let ts = id["hist:".len()..].parse::<u64>().ok();
             if let Some(e) = history::list("", ui::TRAY_HISTORY).into_iter().find(|e| Some(e.ts) == ts) {

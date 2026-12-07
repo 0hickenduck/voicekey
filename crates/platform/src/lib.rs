@@ -9,7 +9,10 @@ mod win;
 #[cfg(windows)]
 use win as imp;
 
-pub use imp::{caret, clicked_front, copy, front_app, inject_key, paste, start_middle_hook, secure_input, start_hook, FrontApp};
+pub use imp::{
+    caret, clicked_front, copy, front_app, inject_key, is_foreground_root, paste, start_middle_hook, secure_input, start_hook,
+    FrontApp,
+};
 
 pub const CTRL: u8 = 1;
 pub const ALT: u8 = 2;

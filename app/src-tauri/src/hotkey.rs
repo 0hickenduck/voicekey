@@ -1,6 +1,6 @@
 //! 长按键：按住超过阈值开始、松开结束（单个修饰键或自定义组合）。点按快捷键：单个修饰键在阈值内松开，或 组合键按下（吞掉不传给前台 App）
 use crate::settings::{Combo, Shortcut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -74,8 +74,10 @@ pub fn valid_hold(codes: &[u32]) -> bool {
 #[derive(Default)]
 pub struct Shared {
     pub config: RwLock<Config>,
-    /// 候选面板打开时吞掉方向键/数字/回车/Esc
+    /// 候选面板打开时吞掉方向键/数字/回车/Esc（只在起点窗口、且没按别的修饰键时）
     pub picking: AtomicBool,
+    /// 候选面板的起点窗口（`FrontApp::root_id`：Windows 根拥有者窗口 / macOS pid）；0 = 不限窗口
+    pub origin: AtomicIsize,
     /// 设置里录制快捷键
     pub recording: AtomicBool,
     /// 录制目标是长按组合（否则为点按快捷键）
@@ -114,7 +116,27 @@ struct State {
 
 pub fn start(shared: Arc<Shared>, tx: UnboundedSender<HotEvent>) {
     let state = Arc::new(Mutex::new(State::default()));
-    pf::start_hook(Box::new(move |e| handle(&shared, &state, &tx, e)));
+    pf::start_hook(Box::new(move |e| handle(&shared, &state, &tx, e, pf::is_foreground_root)));
+}
+
+/// 前台仍是候选面板的起点窗口；没记录起点（单渠道、中键会话）时不限窗口
+fn at_origin(sh: &Shared, in_front: fn(isize) -> bool) -> bool {
+    let id = sh.origin.load(Ordering::Relaxed);
+    id == 0 || in_front(id)
+}
+
+/// 除了正按着说话的长按键以外的修饰键。按住长按键时按 Esc/回车仍照旧取消/上屏
+fn foreign_mods(cfg: &Config, s: &State, e: &KeyEvent) -> u8 {
+    let mut own = 0;
+    if s.active {
+        own |= s.down_code.and_then(pf::modifier).map_or(0, |(f, _)| f);
+    }
+    if s.chord_active {
+        for &m in cfg.chord.iter().flat_map(|c| &c.mods) {
+            own |= pf::modifier(m).map_or(0, |(f, _)| f);
+        }
+    }
+    e.mods & MOD_MASK & !own
 }
 
 pub fn start_mouse(shared: Arc<Shared>, tx: UnboundedSender<HotEvent>) {
@@ -135,15 +157,27 @@ fn middle(sh: &Shared, tx: &UnboundedSender<HotEvent>, swallowed: &mut bool, dow
     true
 }
 
-fn handle(sh: &Shared, st: &Arc<Mutex<State>>, tx: &UnboundedSender<HotEvent>, e: &KeyEvent) -> bool {
+/// in_front：前台窗口是否为该起点（`pf::is_foreground_root`；测试里替换）
+fn handle(
+    sh: &Shared,
+    st: &Arc<Mutex<State>>,
+    tx: &UnboundedSender<HotEvent>,
+    e: &KeyEvent,
+    in_front: fn(isize) -> bool,
+) -> bool {
     if sh.recording.load(Ordering::Relaxed) {
         let mut s = st.lock().unwrap();
         return if sh.record_hold.load(Ordering::Relaxed) { record_hold(sh, &mut s, tx, e) } else { record(sh, &mut s, tx, e) };
     }
-    if e.kind == KeyKind::Down && sh.picking.load(Ordering::Relaxed) {
+    let picking = sh.picking.load(Ordering::Relaxed);
+    if e.kind == KeyKind::Down && picking {
         if let Some(k) = pf::special(e.code) {
-            let _ = tx.send(HotEvent::Pick(k));
-            return true;
+            // 只接管起点窗口里不带修饰键的选择键；切走后或按组合键（Shift+Enter、Ctrl+1）原样放行，Esc 也不取消
+            let plain = foreign_mods(&sh.config.read().unwrap(), &st.lock().unwrap(), e) == 0;
+            if plain && at_origin(sh, in_front) {
+                let _ = tx.send(HotEvent::Pick(k));
+                return true;
+            }
         }
     }
     if sh.paused.load(Ordering::Relaxed) {
@@ -162,7 +196,13 @@ fn handle(sh: &Shared, st: &Arc<Mutex<State>>, tx: &UnboundedSender<HotEvent>, e
     }
     match e.kind {
         KeyKind::Down => {
-            if pf::special(e.code) == Some(Special::Escape) && !e.repeat {
+            // 候选面板打开时 Esc 只由上面接管；这里是单渠道/中键会话，不吞键，是否取消由会话决定
+            if pf::special(e.code) == Some(Special::Escape)
+                && !e.repeat
+                && !picking
+                && foreign_mods(&cfg, &s, e) == 0
+                && at_origin(sh, in_front)
+            {
                 let _ = tx.send(HotEvent::Escape);
             }
             if let Some(p) = cfg.paste.as_ref() {
@@ -499,7 +539,7 @@ mod tests {
         sh.config.write().unwrap().paste = Some(Shortcut { code: k, mods: cflag | sflag, name: "Z".into() });
         let st = Arc::new(Mutex::new(State::default()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let step = |e: KeyEvent| handle(&sh, &st, &tx, &e);
+        let step = |e: KeyEvent| handle(&sh, &st, &tx, &e, |_| true);
         step(ev(KeyKind::Modifier(true), ctrl, cflag));
         step(ev(KeyKind::Modifier(true), shift, cflag | sflag));
         assert!(step(ev(KeyKind::Down, k, cflag | sflag)));
@@ -513,6 +553,109 @@ mod tests {
         assert!(!step(ev(KeyKind::Down, k, cflag)));
         step(ev(KeyKind::Modifier(false), ctrl, 0));
         assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e, HotEvent::PasteLast)));
+    }
+
+    fn special_code(k: Special) -> u32 {
+        (0..256).find(|&c| pf::special(c) == Some(k)).unwrap()
+    }
+
+    fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<HotEvent>) -> Vec<HotEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    const ORIGIN: isize = 42;
+
+    fn picking_shared() -> Shared {
+        let sh = Shared::default();
+        sh.origin.store(ORIGIN, Ordering::Relaxed);
+        sh.picking.store(true, Ordering::Relaxed);
+        sh
+    }
+
+    #[test]
+    fn hotkey_picking_takes_plain_keys_in_origin_window() {
+        let sh = picking_shared();
+        let st = Arc::new(Mutex::new(State::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let at_origin = |id: isize| id == ORIGIN;
+        for k in [Special::Enter, Special::Digit(1), Special::Digit(9), Special::Up, Special::Down, Special::Escape] {
+            assert!(handle(&sh, &st, &tx, &ev(KeyKind::Down, special_code(k), 0), at_origin), "{k:?} 应被接管");
+            assert!(matches!(drain(&mut rx).as_slice(), [HotEvent::Pick(p)] if *p == k));
+        }
+    }
+
+    #[test]
+    fn hotkey_picking_passes_modified_keys_through() {
+        let sh = picking_shared();
+        let st = Arc::new(Mutex::new(State::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let at_origin = |id: isize| id == ORIGIN;
+        let (enter, one, esc) = (special_code(Special::Enter), special_code(Special::Digit(1)), special_code(Special::Escape));
+        // Shift+Enter（聊天框换行）、Ctrl+1（切标签）、Alt+Enter、Win+1、Shift+Esc：放行，不选不取消
+        for (code, mods) in [(enter, pf::SHIFT), (one, pf::CTRL), (enter, pf::ALT), (one, pf::META), (esc, pf::SHIFT)] {
+            assert!(!handle(&sh, &st, &tx, &ev(KeyKind::Down, code, mods), at_origin));
+            assert!(drain(&mut rx).is_empty());
+        }
+    }
+
+    #[test]
+    fn hotkey_picking_ignores_other_windows() {
+        let sh = picking_shared();
+        let st = Arc::new(Mutex::new(State::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let elsewhere = |id: isize| id != ORIGIN;
+        for k in [Special::Enter, Special::Digit(2), Special::Up, Special::Escape] {
+            assert!(!handle(&sh, &st, &tx, &ev(KeyKind::Down, special_code(k), 0), elsewhere), "{k:?} 应放行");
+            // 尤其 Esc：别的窗口里关弹窗不会取消这段口述
+            assert!(drain(&mut rx).is_empty(), "{k:?} 不应触发选择或取消");
+        }
+    }
+
+    #[test]
+    fn hotkey_escape_without_panel_is_reported_but_not_swallowed() {
+        // 单渠道/中键会话：picking=false、无起点。Esc 原样放行，交给会话判断（中键会话忽略，见 controller）
+        let sh = Shared::default();
+        let st = Arc::new(Mutex::new(State::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let esc = special_code(Special::Escape);
+        assert!(!handle(&sh, &st, &tx, &ev(KeyKind::Down, esc, 0), |_| false));
+        assert!(matches!(drain(&mut rx).as_slice(), [HotEvent::Escape]));
+        // Ctrl+Shift+Esc（任务管理器）等组合不算取消
+        assert!(!handle(&sh, &st, &tx, &ev(KeyKind::Down, esc, pf::CTRL | pf::SHIFT), |_| false));
+        assert!(drain(&mut rx).is_empty());
+        // 选择键不接管
+        assert!(!handle(&sh, &st, &tx, &ev(KeyKind::Down, special_code(Special::Enter), 0), |_| true));
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn hotkey_holding_talk_key_still_picks_and_cancels() {
+        // 按住长按键说话时，长按键本身不算「别的修饰键」
+        let alt = mod_code(pf::ALT);
+        let aflag = pf::modifier(alt).unwrap().0;
+        let sh = picking_shared();
+        sh.config.write().unwrap().set_hold(&[alt]);
+        let st = Arc::new(Mutex::new(State::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let at_origin = |id: isize| id == ORIGIN;
+        handle(&sh, &st, &tx, &ev(KeyKind::Modifier(true), alt, aflag), at_origin);
+        std::thread::sleep(THRESHOLD + Duration::from_millis(100));
+        assert!(matches!(drain(&mut rx).as_slice(), [HotEvent::Press, HotEvent::LongPress]));
+        assert!(handle(&sh, &st, &tx, &ev(KeyKind::Down, special_code(Special::Escape), aflag), at_origin));
+        assert!(matches!(drain(&mut rx).as_slice(), [HotEvent::Pick(Special::Escape)]));
+        // 没有候选面板时（单渠道长按）同样能用 Esc 取消
+        sh.picking.store(false, Ordering::Relaxed);
+        sh.origin.store(0, Ordering::Relaxed);
+        assert!(!handle(&sh, &st, &tx, &ev(KeyKind::Down, special_code(Special::Escape), aflag), |_| false));
+        assert!(matches!(drain(&mut rx).as_slice(), [HotEvent::Escape]));
+        // 还没进入长按（刚按下、可能只是 Alt+Enter 之类的组合）时，它仍算修饰键，组合照常交给系统
+        let cfg = sh.config.read().unwrap();
+        let enter = ev(KeyKind::Down, special_code(Special::Enter), aflag);
+        let pending = State { down_code: Some(alt), ..State::default() };
+        assert_eq!(foreign_mods(&cfg, &pending, &enter), aflag);
+        let active = State { down_code: Some(alt), active: true, ..State::default() };
+        assert_eq!(foreign_mods(&cfg, &active, &enter), 0);
+        assert_eq!(foreign_mods(&cfg, &active, &ev(KeyKind::Down, enter.code, aflag | pf::SHIFT)), pf::SHIFT);
     }
 
     #[test]

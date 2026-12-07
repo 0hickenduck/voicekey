@@ -50,13 +50,14 @@
     </div>
   </div>
 </div>
-{#if s.tapShortcut}
-  <h3>点按模式</h3>
+<!-- 中键说话同样按静音自动结束：只开中键、关掉点按快捷键时也要能调 -->
+{#if s.tapShortcut || s.middleClick}
+  <h3>{s.tapShortcut ? "点按模式" : "中键模式"}</h3>
   <div class="group">
     <div class="row">
-      <div class="lbl">静音自动结束<small>{s.silenceStop ? "停顿超过该时长视为说完" : "已关闭，需再点一次快捷键结束"}</small></div>
+      <div class="lbl">静音自动结束<small>{s.silenceStop ? "停顿超过该时长视为说完；快到时浮窗底边有一条细线在缩短" : "已关闭，需再点一次结束"}</small></div>
       {#if s.silenceStop}
-        <input type="range" min="1" max="5" step="0.5" value={s.silence} oninput={(e) => save({ silence: +e.currentTarget.value })} />
+        <input type="range" min="1" max="15" step="0.5" value={s.silence} oninput={(e) => save({ silence: +e.currentTarget.value })} />
         <b class="val">{s.silence} 秒</b>
       {/if}
       <button class="sw" class:on={s.silenceStop} onclick={() => save({ silenceStop: !s.silenceStop })} aria-label="静音自动结束"></button>
@@ -103,5 +104,5 @@
   .recrow.paste { width: 280px; }
   .clear { border: 0; background: none; color: var(--fg3); cursor: pointer; font-size: 13px; padding: 4px; }
   input[type="range"] { accent-color: var(--accent); width: 180px; }
-  .val { width: 48px; }
+  .val { width: 56px; }
 </style>

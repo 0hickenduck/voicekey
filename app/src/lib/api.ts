@@ -17,7 +17,7 @@ export interface Settings {
 export interface HistoryEntry { ts: number; text: string; channel: Channel; lang: "zh" | "ja" | "en" | ""; mix?: string; alts?: { channel: Channel; text: string }[] }
 export interface OfflineStatus { state: "missing" | "downloading" | "ready" | "failed"; progress?: number; error?: string }
 export interface Perms { accessibility: boolean; mic: "granted" | "denied" | "undetermined" }
-export interface UpdateStatus { state: "idle" | "checking" | "latest" | "available" | "downloading" | "error"; version?: string; progress?: number; error?: string }
+export interface UpdateStatus { state: "idle" | "disabled" | "checking" | "latest" | "available" | "downloading" | "error"; version?: string; progress?: number; error?: string }
 export interface AppInfo {
   settings: Settings; platform: "mac" | "win"; arch: string; version: string;
   holdKeys: { id: string; name: string }[]; channels: Channel[];

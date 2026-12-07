@@ -161,7 +161,7 @@ impl Settings {
         if !custom && !voicekey_platform::hold_keys().iter().any(|k| k.id == self.hold_key) {
             self.hold_key = voicekey_platform::hold_keys()[0].id.into();
         }
-        self.silence = self.silence.clamp(1.0, 5.0);
+        self.silence = self.silence.clamp(1.0, 15.0);
         let engines = Channel::engines();
         let mut multi: Vec<Channel> = engines.iter().copied().filter(|c| self.multi.contains(c)).collect();
         if multi.len() < 2 {
@@ -182,5 +182,26 @@ impl Settings {
             Some(c) if self.hold_key == CUSTOM_HOLD => c.name.clone(),
             _ => voicekey_platform::hold_keys().iter().find(|k| k.id == self.hold_key).map_or("", |k| k.name).into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn silence_is_clamped_to_1_to_15_seconds() {
+        for (set, want) in [(0.0, 1.0), (0.5, 1.0), (1.0, 1.0), (5.0, 5.0), (10.0, 10.0), (15.0, 15.0), (15.5, 15.0), (60.0, 15.0)] {
+            let mut s = Settings { silence: set, ..Settings::default() };
+            s.sanitize();
+            assert_eq!(s.silence, want, "silence {set}");
+        }
+    }
+
+    #[test]
+    fn silence_survives_json_round_trip_above_old_limit() {
+        let mut s: Settings = serde_json::from_str(r#"{"silence":10}"#).unwrap();
+        s.sanitize();
+        assert_eq!(s.silence, 10.0);
     }
 }

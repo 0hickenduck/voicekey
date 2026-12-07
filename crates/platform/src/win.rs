@@ -15,9 +15,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_UNICODE, MAPVK_VK_TO_CHAR, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId,
-    SetForegroundWindow, SetWindowsHookExW, TranslateMessage, GUITHREADINFO, HC_ACTION, KBDLLHOOKSTRUCT, MSG,
-    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN,
+    CallNextHookEx, DispatchMessageW, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetWindowThreadProcessId, SetForegroundWindow, SetWindowsHookExW, TranslateMessage, GA_ROOTOWNER, GUITHREADINFO,
+    HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN,
 };
 
 /// 自己注入的事件打标记（dwExtraInfo），钩子里跳过
@@ -257,6 +258,26 @@ impl FrontApp {
             let _ = SetForegroundWindow(HWND(self.0 as *mut _));
         }
     }
+
+    /// 根拥有者窗口句柄：同一程序里弹出的对话框与主窗口算同一个
+    pub fn root_id(&self) -> isize {
+        root_owner(HWND(self.0 as *mut _))
+    }
+
+    pub fn is_foreground(&self) -> bool {
+        is_foreground_root(self.root_id())
+    }
+}
+
+fn root_owner(h: HWND) -> isize {
+    let root = unsafe { GetAncestor(h, GA_ROOTOWNER) };
+    if root.is_invalid() { h.0 as isize } else { root.0 as isize }
+}
+
+/// 当前前台窗口的根拥有者是否为 id（`FrontApp::root_id`）。不加锁，可在键盘钩子线程里调用
+pub fn is_foreground_root(id: isize) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    id != 0 && !fg.is_invalid() && root_owner(fg) == id
 }
 
 pub mod perm {

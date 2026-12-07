@@ -5,6 +5,8 @@
 
   let model = $state<Model>({ recording: false, rows: [], sel: 0 });
   let level = $state(0);
+  /** 静音倒计时剩余毫秒：静音过半时后端发一次，开口/结束时发 null */
+  let quiet = $state<number | null>(null);
   let shake = $state(-1);
   let platform = $state("mac");
   let root: HTMLDivElement;
@@ -67,6 +69,7 @@
     const un = [
       on<Model>("pick", receive),
       on<number>("level", (v) => (level = v)),
+      on<number | null>("quiet", (ms) => (quiet = ms)),
       on<Settings>("settings", (s) => applyLook(platform, s.theme)),
       on<number>("pick-shake", (i) => {
         shake = -1;
@@ -81,8 +84,9 @@
 </script>
 
 <!-- 紧凑面板：无标题栏/页脚/图标。选中行左侧是音量条（录音中）→ 转圈（定稿中）→ 序号（完成）；
-     其余行只显示一行、变淡。快捷键照旧：1-N 选择、↑↓ 切换、↵ 上屏、Esc 取消。 -->
-<div class="pick" bind:this={root} style:--lines={lines} oncontextmenu={(e) => { e.preventDefault(); call("pick_key", { key: "Escape" }); }}>
+     其余行只显示一行、变淡。快捷键照旧：1-N 选择、↑↓ 切换、↵ 上屏、Esc 取消。
+     停麦后选中行高亮褪淡（在听 → 等你挑）；静音快到点时底边一条细线从右往左缩短。 -->
+<div class="pick" class:idle={!model.recording} bind:this={root} style:--lines={lines} oncontextmenu={(e) => { e.preventDefault(); call("pick_key", { key: "Escape" }); }}>
   {#each model.rows as r, i (r.channel)}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -115,6 +119,7 @@
       <span class="ch">{#if !model.recording && i === model.sel && !waiting}↵ {/if}{CH[r.channel].short}</span>
     </div>
   {/each}
+  {#if quiet != null && model.recording}<div class="quiet" style:animation-duration="{quiet}ms"></div>{/if}
 </div>
 
 <style>
@@ -122,11 +127,21 @@
     margin: 6px; width: calc(100% - 12px); max-height: calc(100vh - 12px); overflow-y: auto; scrollbar-width: none;
     border-radius: 12px; background: var(--pop); backdrop-filter: blur(36px) saturate(1.8);
     -webkit-backdrop-filter: blur(36px) saturate(1.8); box-shadow: 0 4px 16px rgba(20, 20, 50, 0.16); border: 1px solid var(--line);
-    padding: 3px;
+    padding: 3px; position: relative;
   }
   :global(.win) .pick { border-radius: 10px; }
   .row { display: flex; align-items: flex-start; gap: 8px; padding: 5px 8px; border-radius: 8px; cursor: pointer; }
   .row.active { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  /* 停麦后高亮柔和褪淡；开始/接着说时立刻恢复（过渡只写在 idle 上） */
+  .pick.idle .row { transition: background-color 0.6s ease; }
+  .pick.idle .row.active { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+  /* 静音倒计时：2px 细线贴底边，CSS 一次性缩到 0（右端向左），不逐帧推送 */
+  .quiet {
+    position: absolute; left: 12px; right: 12px; bottom: 1px; height: 2px; border-radius: 1px;
+    background: var(--accent); opacity: 0.5; transform-origin: left center; pointer-events: none;
+    animation: drain linear forwards;
+  }
+  @keyframes drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
   .row.shake { animation: shake 0.3s; }
   .lead { width: 18px; height: 21px; flex: none; display: grid; place-items: center; }
   .num { font-size: 10.5px; color: var(--fg3); font-variant-numeric: tabular-nums; }

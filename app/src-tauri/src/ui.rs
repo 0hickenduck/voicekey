@@ -17,6 +17,8 @@ const HUD_H: f64 = 120.0;
 const PICK_W: f64 = 400.0;
 /// 托盘里列出的最近识别条数
 pub const TRAY_HISTORY: usize = 3;
+/// 托盘「↩ 刚取消」那一行的菜单 id
+pub const CANCELLED_ID: &str = "hist-cancelled";
 
 static HUD_TOKEN: AtomicU64 = AtomicU64::new(0);
 /// 候选面板锚点（统一坐标空间：macOS 逻辑点 / Windows 物理像素）
@@ -267,11 +269,19 @@ fn tray_menu<R: Runtime>(app: &AppHandle<R>, s: &Settings, paused: bool) -> taur
     }
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
     let recent = if s.history { crate::history::list("", TRAY_HISTORY) } else { Vec::new() };
-    if !recent.is_empty() {
+    // 刚取消的一段（只在内存）：按时间排进最近识别里，取消后紧接着就在第一行
+    let cancelled = if s.history { crate::history::cancelled() } else { None };
+    if !recent.is_empty() || cancelled.is_some() {
         let paste = s.paste_shortcut.as_ref().map(|p| format!("，{} 粘贴第一条", p.title())).unwrap_or_default();
         items.push(Box::new(MenuItem::with_id(app, "hist-head", format!("最近识别（点击复制{paste}）"), false, None::<&str>)?));
-        for e in recent {
-            items.push(Box::new(MenuItem::with_id(app, format!("hist:{}", e.ts), menu_snippet(&e.text), true, None::<&str>)?));
+        let mut rows: Vec<(String, String)> =
+            recent.iter().map(|e| (format!("hist:{}", e.ts), menu_snippet(&e.text))).collect();
+        if let Some(c) = cancelled {
+            let at = recent.iter().position(|e| e.ts < c.ts).unwrap_or(recent.len());
+            rows.insert(at, (CANCELLED_ID.into(), format!("↩ 刚取消：{}", menu_snippet(&c.text))));
+        }
+        for (id, label) in rows {
+            items.push(Box::new(MenuItem::with_id(app, id, label, true, None::<&str>)?));
         }
         items.push(Box::new(PredefinedMenuItem::separator(app)?));
     }

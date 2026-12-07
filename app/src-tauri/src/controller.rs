@@ -20,6 +20,8 @@ pub enum Msg {
     Partial { gen: u64, ch: Channel, seg: usize, text: String },
     Done { gen: u64, ch: Channel, seg: usize, res: Result<String, String> },
     Timeout { token: u64 },
+    /// 候选框一个字都没识别出来：延时自动收起。gen/token 不变（没有新会话、没有接着说）才生效
+    Dismiss { gen: u64, token: u64 },
     Flush,
     PickChoose(usize),
     PickKey(Special),
@@ -132,6 +134,8 @@ pub struct Ctl {
     auto_stop: bool,
     heard_voice: bool,
     last_voice: Instant,
+    /// 已通知浮层显示静音倒计时细线
+    quiet: bool,
     typer: Option<Typer>,
     segs: Segments,
     rows: Vec<Row>,
@@ -192,6 +196,7 @@ pub fn spawn(app: AppHandle, qwen: Arc<QwenEngine>, rx: UnboundedReceiver<Msg>) 
         auto_stop: false,
         heard_voice: false,
         last_voice: Instant::now(),
+        quiet: false,
         typer: None,
         segs: Segments::default(),
         rows: Vec::new(),
@@ -247,6 +252,11 @@ impl Ctl {
             Msg::Done { gen, ch, seg, res } if gen == self.gen => self.done(ch, seg, res),
             Msg::Timeout { token } if token == self.timeout_token && self.mode != Mode::Idle => {
                 self.abort(Some("识别超时".into()))
+            }
+            Msg::Dismiss { gen, token } if gen == self.gen && token == self.timeout_token && self.pick_empty() => {
+                // 只收起、放开按键拦截；不切回起点窗口（用户这 1.5 秒里可能已经切走了）
+                self.front = None;
+                self.cancel();
             }
             Msg::Flush => {
                 self.flush_pending = false;
@@ -328,7 +338,7 @@ impl Ctl {
                 }
             }
             HotEvent::Escape => {
-                if matches!(self.mode, Mode::Single(_) | Mode::Pick) {
+                if esc_cancels(self.mode, self.mouse) {
                     self.abort(None)
                 }
             }
@@ -350,7 +360,8 @@ impl Ctl {
                 if self.recording || self.mode != Mode::Idle {
                     return;
                 }
-                if let Some(e) = history::list("", 1).pop() {
+                // 最近上屏的一条，或者更晚取消掉的那段（只在内存里）
+                if let Some(e) = history::latest_for_paste() {
                     tauri::async_runtime::spawn(async move { pf::paste(&e.text) });
                 }
             }
@@ -476,6 +487,7 @@ impl Ctl {
         }
         self.recording = false;
         self.auto_stop = false;
+        self.set_quiet(None);
         if let Some(mut r) = self.recorder.take() {
             r.stop();
         }
@@ -600,6 +612,9 @@ impl Ctl {
                 self.user_picked = true;
             }
             self.front = pf::front_app();
+            // 键盘会话只在起点窗口里接管选择键；先写起点再打开拦截，钩子线程不会读到旧值
+            let origin = self.front.filter(|_| !self.mouse).map_or(0, |f| f.root_id());
+            self.hk.origin.store(origin, Ordering::Relaxed);
             // 鼠标会话的面板可能一直开着，不吞方向键/数字/回车，免得别处打字失灵
             self.hk.picking.store(!self.mouse, Ordering::Relaxed);
             // 安全输入下钩子收不到方向键/数字：改为让面板取得焦点自己接收按键
@@ -735,6 +750,13 @@ impl Ctl {
                         self.stop_recording();
                         self.mode = Mode::Idle;
                         self.tasks.clear();
+                    } else if self.pick_empty() {
+                        // 一个字都没识别出来（开口前就超时、各路都失败）：留 1.5 秒看清提示，再自动收起、放开按键
+                        let (gen, token, tx) = (self.gen, self.timeout_token, self.tx.clone());
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                            let _ = tx.send(Msg::Dismiss { gen, token });
+                        });
                     }
                 }
                 self.emit_rows();
@@ -743,18 +765,25 @@ impl Ctl {
         }
     }
 
-    /// 说过话后静音超过设定时长即结束；一直没开口则 8 秒后放弃。设置里关闭后只能手动结束
+    /// 说过话后静音超过设定时长即结束；一直没开口则至少等 8 秒（设定更长时按设定）。设置里关闭后只能手动结束。
+    /// 静音过半时让浮层显示倒计时细线：跨过半程、恢复说话时各通知一次，不逐帧推送
     fn check_silence(&mut self, level: f32) {
-        if !self.recording || !self.auto_stop || !self.settings.read().unwrap().silence_stop {
-            return;
+        let (enabled, silence) = {
+            let s = self.settings.read().unwrap();
+            (s.silence_stop, s.silence)
+        };
+        if !self.recording || !self.auto_stop || !enabled {
+            return self.set_quiet(None);
         }
         if level > 0.3 {
-            self.speaking();
-        } else {
-            let limit = if self.heard_voice { self.settings().silence } else { 8.0 };
-            if self.last_voice.elapsed().as_secs_f64() > limit {
-                self.end();
-            }
+            return self.speaking();
+        }
+        let limit = silence_limit(silence, self.heard_voice);
+        let silent_for = self.last_voice.elapsed().as_secs_f64();
+        if silent_for > limit {
+            self.end();
+        } else if silent_for > limit / 2.0 {
+            self.set_quiet(Some(((limit - silent_for) * 1000.0) as u64));
         }
     }
 
@@ -763,7 +792,24 @@ impl Ctl {
         if self.recording {
             self.heard_voice = true;
             self.last_voice = Instant::now();
+            self.set_quiet(None);
         }
+    }
+
+    /// 静音倒计时细线：Some(剩余毫秒) 出现并开始缩短，None 立即消失；状态没变不重复发
+    fn set_quiet(&mut self, left_ms: Option<u64>) {
+        if self.quiet == left_ms.is_some() {
+            return;
+        }
+        self.quiet = left_ms.is_some();
+        let _ = self.app.emit("quiet", left_ms);
+    }
+
+    /// 候选框已停止、各路都结束且没有一条有字（全是报错/跳过）
+    fn pick_empty(&self) -> bool {
+        self.mode == Mode::Pick
+            && !self.recording
+            && self.rows.iter().all(|r| matches!(r.state, RowState::Error | RowState::Skip))
     }
 
     fn end(&mut self) {
@@ -812,6 +858,8 @@ impl Ctl {
         };
         if let Some(ch) = kept {
             self.remember(ch, &partial, Vec::new());
+        } else if message.is_none() {
+            self.stash_cancelled(mode, &partial);
         }
         self.cancel();
         if mode == Mode::Pick {
@@ -863,9 +911,25 @@ impl Ctl {
         }
         if self.mode == Mode::Pick {
             self.hk.picking.store(false, Ordering::Relaxed);
+            self.hk.origin.store(0, Ordering::Relaxed);
             ui::pick_hide(&self.app);
         }
         self.mode = Mode::Idle;
+    }
+
+    /// 用户取消时已识别出的文字只暂存在内存（托盘「刚取消」、粘贴快捷键能捞回），不写 history.jsonl
+    fn stash_cancelled(&self, mode: Mode, single_text: &str) {
+        let found = match mode {
+            Mode::Single(ch) => Some((ch, single_text.to_string())),
+            Mode::Pick => cancel_keep(&self.rows, self.sel).map(|r| (r.channel, r.text.clone())),
+            Mode::Compare | Mode::Idle => None,
+        };
+        let Some((ch, text)) = found.filter(|(_, t)| !t.trim().is_empty()) else { return };
+        if !self.settings.read().unwrap().history {
+            return;
+        }
+        history::set_cancelled(history::Entry::new(ch, &text, Vec::new()));
+        ui::refresh_tray_now(&self.app);
     }
 
     fn pick_key(&mut self, k: Special) {
@@ -979,9 +1043,67 @@ impl Ctl {
     }
 }
 
+/// 静音多久自动结束：开口前至少等 8 秒，免得先想一会儿就被判成没说话；设定更长时按设定
+fn silence_limit(silence: f64, heard_voice: bool) -> f64 {
+    if heard_voice { silence } else { silence.max(8.0) }
+}
+
+/// 不吞键的全局 Esc（候选框以外的会话）是否取消：单渠道照旧；中键会话不接管键盘，用右键候选框取消
+fn esc_cancels(mode: Mode, mouse: bool) -> bool {
+    match mode {
+        Mode::Single(_) => true,
+        Mode::Pick => !mouse,
+        Mode::Compare | Mode::Idle => false,
+    }
+}
+
+/// 取消时留下哪一行：选中行有字就用它，否则第一条有字的行（报错/跳过行里是提示语，不算）
+fn cancel_keep(rows: &[Row], sel: usize) -> Option<&Row> {
+    let has_text = |r: &&Row| matches!(r.state, RowState::Listen | RowState::Wait | RowState::Final) && !r.text.is_empty();
+    rows.get(sel).filter(has_text).or_else(|| rows.iter().find(has_text))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Segments;
+    use super::*;
+    use crate::settings::Channel;
+
+    fn row(channel: Channel, state: RowState, text: &str) -> Row {
+        Row { channel, text: text.into(), state, ms: None }
+    }
+
+    #[test]
+    fn silence_limit_waits_at_least_8s_before_first_word() {
+        assert_eq!(silence_limit(1.5, false), 8.0);
+        assert_eq!(silence_limit(10.0, false), 10.0);
+        assert_eq!(silence_limit(15.0, false), 15.0);
+        assert_eq!(silence_limit(1.5, true), 1.5);
+        assert_eq!(silence_limit(10.0, true), 10.0);
+    }
+
+    #[test]
+    fn hotkey_escape_never_cancels_mouse_session() {
+        assert!(!esc_cancels(Mode::Pick, true));
+        assert!(esc_cancels(Mode::Pick, false));
+        assert!(esc_cancels(Mode::Single(Channel::Doubao), false));
+        assert!(!esc_cancels(Mode::Compare, false));
+        assert!(!esc_cancels(Mode::Idle, false));
+    }
+
+    #[test]
+    fn cancel_keeps_selected_text_or_first_row_with_text() {
+        let rows = [
+            row(Channel::Doubao, RowState::Error, "没有识别到内容"),
+            row(Channel::Qwen, RowState::Wait, "千问的半句"),
+            row(Channel::Baidu, RowState::Final, "百度的定稿"),
+        ];
+        assert_eq!(cancel_keep(&rows, 2).map(|r| r.channel), Some(Channel::Baidu));
+        // 选中行是报错提示：退到第一条有字的行
+        assert_eq!(cancel_keep(&rows, 0).map(|r| r.channel), Some(Channel::Qwen));
+        let empty = [row(Channel::Doubao, RowState::Error, "网络错误"), row(Channel::Offline, RowState::Skip, "离线模型未下载，已跳过")];
+        assert!(cancel_keep(&empty, 0).is_none());
+        assert!(cancel_keep(&[row(Channel::Doubao, RowState::Listen, "")], 0).is_none());
+    }
 
     #[test]
     fn resumed_segments_join_in_order_and_wait_for_all() {
